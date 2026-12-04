@@ -425,7 +425,7 @@ async def synthesize(text: str, out: Path) -> None:
 
 
 # ---------------------------------------------------------------- 사이트
-def load_previous(site_url: str) -> list[dict]:
+def load_previous(site_url: str, n_new: int = 1) -> list[dict]:
     if not site_url:
         return []
     raw = fetch_bytes(f"{site_url}/episodes.json", timeout=15)
@@ -436,7 +436,7 @@ def load_previous(site_url: str) -> list[dict]:
     except ValueError:
         return []
     kept = []
-    for ep in eps[: CONFIG["keep_episodes"] - 1]:
+    for ep in eps[: max(CONFIG["keep_episodes"] - n_new, 0)]:
         dest = SITE / ep["file"]
         dest.parent.mkdir(parents=True, exist_ok=True)
         data = fetch_bytes(f"{site_url}/{ep['file']}", timeout=60)
@@ -530,6 +530,39 @@ def set_output(value: str) -> None:
             f.write(f"build={value}\n")
 
 
+def parse_manual(raw: str, base: dict) -> tuple[str, list[tuple]]:
+    """원고 텍스트에서 음성 지시를 읽고 낭독용 대본을 만든다. 호출할 때마다 base 설정으로 초기화."""
+    CONFIG.update(base)
+    sample_parts: list[tuple] = []
+    body = []
+    for x in raw.splitlines():
+        m = re.match(r"^\s*@(성우|목소리|voice|속도|rate|톤|tone|음높이|pitch|음량|volume)\s*[:=]\s*(.+?)\s*$", x, re.I)
+        if not m:
+            body.append(x)
+        elif m.group(1).lower() in ("성우", "목소리", "voice"):
+            if m.group(2).strip() in ("샘플", "비교", "sample"):
+                sample_parts = [("", "", "", "", "")]
+            else:
+                CONFIG["voice"] = resolve_voice(m.group(2))
+        elif m.group(1).lower() in ("톤", "tone"):
+            t = TONES.get(m.group(2).strip())
+            if t:
+                CONFIG["rate"], CONFIG["pitch"], CONFIG["volume"] = t
+        elif m.group(1).lower() in ("음높이", "pitch"):
+            CONFIG["pitch"] = norm_hz(m.group(2))
+        elif m.group(1).lower() in ("음량", "volume"):
+            CONFIG["volume"] = norm_rate(m.group(2))
+        else:
+            CONFIG["rate"] = norm_rate(m.group(2))
+    lines = [speak(x) for x in body]
+    script = "\n".join(x for x in lines if x.strip(" .,"))
+    if sample_parts:
+        demo = "\n".join(script.splitlines()[:9])
+        sample_parts = [(f"{name} 목소리입니다.\n{demo}", v, r, p, vo) for name, v, r, p, vo in SAMPLES]
+        script = "\n".join(t[0] for t in sample_parts)
+    return script, sample_parts
+
+
 def main() -> int:
     dry = "--dry-run" in sys.argv
     force = "--force" in sys.argv or os.environ.get("FORCE_BUILD") == "1"
@@ -567,33 +600,8 @@ def main() -> int:
             print(f"[수집] {sec}/{f['name']}: {len(items)}건")
 
     if manual:
-        raw = manual_file.read_text(encoding="utf-8-sig")
-        body = []
-        for x in raw.splitlines():
-            m = re.match(r"^\s*@(성우|목소리|voice|속도|rate|톤|tone|음높이|pitch|음량|volume)\s*[:=]\s*(.+?)\s*$", x, re.I)
-            if not m:
-                body.append(x)
-            elif m.group(1).lower() in ("성우", "목소리", "voice"):
-                if m.group(2).strip() in ("샘플", "비교", "sample"):
-                    sample_parts = [("", "", "", "", "")]
-                else:
-                    CONFIG["voice"] = resolve_voice(m.group(2))
-            elif m.group(1).lower() in ("톤", "tone"):
-                t = TONES.get(m.group(2).strip())
-                if t:
-                    CONFIG["rate"], CONFIG["pitch"], CONFIG["volume"] = t
-            elif m.group(1).lower() in ("음높이", "pitch"):
-                CONFIG["pitch"] = norm_hz(m.group(2))
-            elif m.group(1).lower() in ("음량", "volume"):
-                CONFIG["volume"] = norm_rate(m.group(2))
-            else:
-                CONFIG["rate"] = norm_rate(m.group(2))
-        lines = [speak(x) for x in body]
-        script = "\n".join(x for x in lines if x.strip(" .,"))
-        if sample_parts:
-            demo = "\n".join(script.splitlines()[:9])
-            sample_parts = [(f"{name} 목소리입니다.\n{demo}", v, r, p, vo) for name, v, r, p, vo in SAMPLES]
-            script = "\n".join(t[0] for t in sample_parts)
+        base = {k: CONFIG[k] for k in ("voice", "rate", "pitch", "volume")}
+        script, sample_parts = parse_manual(manual_file.read_text(encoding="utf-8-sig"), base)
     else:
         script = build_script(collected, now)
     if not script:
@@ -607,7 +615,9 @@ def main() -> int:
     if SITE.exists():
         shutil.rmtree(SITE)
     (SITE / "episodes").mkdir(parents=True)
-    previous = load_previous(site_url)
+    short_file = ROOT / "manual" / "today_short.txt"
+    has_short = manual and short_file.exists() and not sample_parts
+    previous = load_previous(site_url, 2 if has_short else 1)
 
     eid = now.strftime("%Y%m%d-%H%M")
     mt = re.search(r"(\d\d):(\d\d) 방송", why)
@@ -634,7 +644,34 @@ def main() -> int:
         "script": f"episodes/{eid}.txt",
     }
     (SITE / "episodes" / f"{eid}.txt").write_text(script, encoding="utf-8")
-    episodes = [ep] + previous
+    extra: list[dict] = []
+    if has_short:
+        s_script, _ = parse_manual(short_file.read_text(encoding="utf-8-sig"), base)
+        if s_script:
+            sid = f"{eid}-short"
+            smp3 = SITE / "episodes" / f"{sid}.mp3"
+            print(f"[숏버전] 대본 {len(s_script)}자 / {CONFIG['voice']}")
+            try:
+                asyncio.run(synthesize(s_script, smp3))
+            except Exception as e:  # noqa: BLE001
+                print(f"[경고] 숏버전 마이크로소프트 음성 실패, 구글 음성으로 대체합니다: {e}")
+                synthesize_gtts(s_script, smp3)
+            ssize = smp3.stat().st_size
+            (SITE / "episodes" / f"{sid}.txt").write_text(s_script, encoding="utf-8")
+            extra.append({
+                "id": sid,
+                "title": f"{now:%Y-%m-%d} 5분 요약 브리핑",
+                "date": (now - timedelta(seconds=1)).isoformat(),
+                "file": f"episodes/{sid}.mp3",
+                "size": ssize,
+                "duration": int(ssize / BYTES_PER_SEC),
+                "summary": s_script[:200],
+                "script": f"episodes/{sid}.txt",
+            })
+            print(f"숏버전 완료: {extra[0]['duration'] // 60}분 {extra[0]['duration'] % 60}초")
+        else:
+            print("[경고] today_short.txt 가 비어 있어 숏버전은 건너뜁니다.")
+    episodes = [ep] + extra + previous
     shutil.copy(mp3, SITE / "latest.mp3")
     (SITE / "episodes.json").write_text(
         json.dumps(episodes, ensure_ascii=False, indent=1), encoding="utf-8"

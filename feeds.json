@@ -7,7 +7,7 @@
   "volume": "+8%",
   "target_chars": 3800,
   "window_hours": 14,
-  "keep_episodes": 6,
+  "keep_episodes": 8,
   "sections": {
     "종합": [
       {"name": "연합뉴스", "url": "https://www.yna.co.kr/rss/news.xml"},
